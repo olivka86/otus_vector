@@ -1,0 +1,104 @@
+# Входные данные - принимаем логи от Filebeat через TCP
+[sources.filebeat_tcp]
+type = "socket"
+mode = "tcp"
+address = "0.0.0.0:6000"
+
+# Парсинг логов через VRL
+[transforms.nginx_parser]
+type = "remap"
+inputs = ["filebeat_tcp"]
+source = '''
+# Проверяем тип лога
+if exists(.log_type) {
+  .log_parser = "vrl"
+  
+  # Парсинг access логов nginx
+  if .log_type == "nginx_access" {
+    # Регулярное выражение для парсинга access лога
+    re = r'^(?P<client_ip>\S+) - (?P<remote_user>\S+) \[(?P<timestamp>[^\]]+)\] "(?P<method>\S+) (?P<request>\S+) HTTP/(?P<http_version>\S+)" (?P<response_code>\d+) (?P<body_sent_bytes>\d+) "(?P<http_referer>[^"]*)" "(?P<user_agent>[^"]*)"'
+    
+    if match!(.message, re) {
+      .nginx = {}
+      .nginx.client_ip = .client_ip
+      .nginx.remote_user = .remote_user
+      .nginx.timestamp = .timestamp
+      .nginx.method = .method
+      .nginx.request = .request
+      .nginx.http_version = .http_version
+      .nginx.response_code = to_int!(.response_code)
+      .nginx.body_sent_bytes = to_int!(.body_sent_bytes)
+      .nginx.http_referer = .http_referer
+      .nginx.user_agent = .user_agent
+      
+      # Удаляем исходное сообщение
+      del(.message)
+      del(.client_ip)
+      del(.remote_user)
+      del(.timestamp)
+      del(.method)
+      del(.request)
+      del(.http_version)
+      del(.response_code)
+      del(.body_sent_bytes)
+      del(.http_referer)
+      del(.user_agent)
+    }
+  }
+  
+  # Парсинг error логов nginx
+  if .log_type == "nginx_error" {
+    re = r'^(?P<timestamp>\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}) \[(?P<level>\w+)\] (?P<pid>\d+)#(?P<tid>\d+): \*(?P<connection_id>\d+) (?P<message>.*), client: (?P<client_ip>[\d\.]+), server: (?P<server>[^,]+), request: "(?P<request>[^"]+)", host: "(?P<host>[^"]+)"'
+    
+    if match!(.message, re) {
+      .nginx = {}
+      .nginx.timestamp = .timestamp
+      .nginx.level = .level
+      .nginx.pid = to_int!(.pid)
+      .nginx.tid = to_int!(.tid)
+      .nginx.connection_id = to_int!(.connection_id)
+      .nginx.error_message = .message
+      .nginx.client_ip = .client_ip
+      .nginx.server = .server
+      .nginx.request = .request
+      .nginx.host = .host
+      
+      del(.message)
+      del(.timestamp)
+      del(.level)
+      del(.pid)
+      del(.tid)
+      del(.connection_id)
+      del(.client_ip)
+      del(.server)
+      del(.request)
+      del(.host)
+    }
+  }
+  
+  # Добавляем общие поля
+  .environment = "production"
+  .processed_by = "vector"
+}
+
+# Добавляем timestamp
+.@timestamp = now()
+'''
+
+# Выходные данные - отправка в Elasticsearch
+[sinks.elasticsearch]
+type = "elasticsearch"
+inputs = ["nginx_parser"]
+endpoints = ["http://localhost:9200"]
+mode = "normal"
+
+# Настройка индекса для обычного режима (normal)
+[sinks.elasticsearch.normal]
+index = "vector-nginx-%Y-%m-%d"
+
+# Для отладки - вывод в консоль
+[sinks.console]
+type = "console"
+inputs = ["nginx_parser"]
+encoding.codec = "json"
+
